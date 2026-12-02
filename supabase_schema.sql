@@ -81,7 +81,9 @@ create table if not exists sale_reservations (
     expires_at timestamptz,
     finished_at timestamptz,
     report_sent boolean not null default false,
-    created_at timestamptz not null default now()
+    created_at timestamptz not null default now(),
+    mode text not null default 'hours',   -- 'hours' = ساعتی، 'members' = ممبری
+    members bigint                         -- تعداد ممبرِ خریداری‌شده، فقط برای mode='members'
 );
 create index if not exists sale_res_day on sale_reservations (day, status);
 create index if not exists sale_res_user on sale_reservations (user_id, created_at desc);

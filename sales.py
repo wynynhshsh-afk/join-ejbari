@@ -77,8 +77,12 @@ BTN_BACK = "🔙 بازگشت"
 BTN_CANCEL = "❌ انصراف از رزرو"
 BTN_TYPE_CHAT = "📢 کانال / گروه"
 BTN_TYPE_BOT = "🤖 ربات"
+BTN_MODE_MEMBER = "🎯 خرید تعرفه ممبری"
+BTN_MODE_HOURLY = "⏰ خرید تعرفه ساعتی"
 TYPE_LABEL = {"chat": "📢 کانال/گروه", "bot": "🤖 ربات"}
+MODE_LABEL = {"members": "🎯 ممبری", "hours": "⏰ ساعتی"}
 SKIP_WORDS = {"-", "—", "–", "0", "ندارم", "خیر", "هیچ"}
+MAX_MEMBER_TARIFF = 100_000_000
 
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
@@ -163,6 +167,10 @@ def fmt_money(amount: int) -> str:
     return f"{int(amount):,} تومان"
 
 
+def fmt_members(count: int) -> str:
+    return f"{int(count):,} ممبر"
+
+
 def fmt_card(number: str) -> str:
     return " ".join(number[i:i + 4] for i in range(0, len(number), 4))
 
@@ -197,7 +205,15 @@ RES: dict = {}      # reservation_id -> row (دقیقاً ستون‌های sale
 PAY: dict = {}      # payment_id -> row (دقیقاً ستون‌های sale_payments)
 USERS: dict = {}    # user_id -> row (دقیقاً ستون‌های sale_users)
 
-CFG: dict = {"enabled": False, "tariffs": [], "bot_tariffs": [], "card_number": "", "card_name": "", "lanes": 0}
+CFG: dict = {
+    "enabled": False,
+    "tariffs": [],
+    "bot_tariffs": [],
+    "member_tariffs": [],
+    "card_number": "",
+    "card_name": "",
+    "lanes": 0,
+}
 
 TABLE_PK = {"sale_reservations": "id", "sale_payments": "id", "sale_users": "user_id"}
 _DIRTY: dict = {}
@@ -223,7 +239,15 @@ def mark_dirty(table: str, row: dict) -> None:
 def _db_upsert(table: str, rows: list) -> None:
     pk = TABLE_PK[table]
     for i in range(0, len(rows), 100):
-        core.supabase.table(table).upsert(rows[i:i + 100], on_conflict=pk).execute()
+        chunk = rows[i:i + 100]
+        try:
+            core.supabase.table(table).upsert(chunk, on_conflict=pk).execute()
+        except Exception:  # noqa: BLE001
+            if table != "sale_reservations":
+                raise
+            # دیتابیس هنوز migrate نشده (ستون‌های mode/members وجود ندارند)؛ بدون آن‌ها دوباره تلاش کن
+            legacy = [{k: v for k, v in row.items() if k not in ("mode", "members")} for row in chunk]
+            core.supabase.table(table).upsert(legacy, on_conflict=pk).execute()
 
 
 async def flush() -> bool:
@@ -316,24 +340,26 @@ async def schema_error() -> Optional[str]:
 
 
 async def load_config() -> None:
-    enabled, tariffs, bot_tariffs, card, lanes = await asyncio.gather(
+    enabled, tariffs, bot_tariffs, member_tariffs, card, lanes = await asyncio.gather(
         core.get_setting("sale_enabled"),
         core.get_setting("sale_tariffs"),
         core.get_setting("sale_bot_tariffs"),
+        core.get_setting("sale_member_tariffs"),
         core.get_setting("sale_card"),
         core.get_setting("sale_lanes"),
     )
     CFG["enabled"] = enabled == "1"
 
-    def _tariffs(raw) -> list:
+    def _tariffs(raw, key: str = "hours") -> list:
         try:
             parsed = json.loads(raw) if raw else []
-            return [{"hours": int(t["hours"]), "price": int(t["price"])} for t in parsed if int(t["hours"]) > 0]
+            return [{key: int(t[key]), "price": int(t["price"])} for t in parsed if int(t[key]) > 0]
         except (ValueError, TypeError, KeyError):
             return []
 
     CFG["tariffs"] = _tariffs(tariffs)
     CFG["bot_tariffs"] = _tariffs(bot_tariffs)
+    CFG["member_tariffs"] = _tariffs(member_tariffs, "members")
     try:
         card_obj = json.loads(card) if card else {}
         CFG["card_number"] = str(card_obj.get("number", ""))
@@ -351,6 +377,7 @@ async def persist_config(*keys: str) -> list:
         "enabled": ("sale_enabled", "1" if CFG["enabled"] else "0"),
         "tariffs": ("sale_tariffs", json.dumps(CFG["tariffs"], ensure_ascii=False)),
         "bot_tariffs": ("sale_bot_tariffs", json.dumps(CFG["bot_tariffs"], ensure_ascii=False)),
+        "member_tariffs": ("sale_member_tariffs", json.dumps(CFG["member_tariffs"], ensure_ascii=False)),
         "card": ("sale_card", json.dumps({"number": CFG["card_number"], "name": CFG["card_name"]}, ensure_ascii=False)),
         "lanes": ("sale_lanes", str(CFG["lanes"])),
     }
@@ -372,7 +399,10 @@ def sale_ready() -> bool:
 
 
 def config_complete() -> bool:
-    return bool((CFG["tariffs"] or CFG["bot_tariffs"]) and CFG["card_number"] and CFG["card_name"] and CFG["lanes"] > 0)
+    return bool(
+        (CFG["tariffs"] or CFG["bot_tariffs"] or CFG["member_tariffs"])
+        and CFG["card_number"] and CFG["card_name"] and CFG["lanes"] > 0
+    )
 
 
 def tariffs_for(kind: str) -> list:
@@ -386,6 +416,21 @@ def available_kinds() -> list:
     if CFG["bot_tariffs"]:
         kinds.append("bot")
     return kinds
+
+
+def available_kinds_for_mode(mode: str) -> list:
+    """نوع‌های (کانال/گروه، ربات) قابل‌خرید برای یک حالت تعرفه (ممبری/ساعتی)."""
+    if mode == "members":
+        return ["chat", "bot"] if CFG["member_tariffs"] else []
+    return available_kinds()
+
+
+def mode_available(mode: str) -> bool:
+    return bool(available_kinds_for_mode(mode))
+
+
+def available_modes() -> list:
+    return [m for m in ("members", "hours") if mode_available(m)]
 
 
 def res_kind(res: dict) -> str:
@@ -404,8 +449,8 @@ def norm_digits(text: str) -> str:
     return (text or "").translate(core._PERSIAN_DIGITS)
 
 
-def parse_tariffs(text: str) -> tuple:
-    """خروجی: (لیست تعرفه‌ها، خطوط نامعتبر). هر خط: «ساعت = مبلغ»."""
+def parse_tariffs(text: str, unit_key: str = "hours", max_unit: int = 8760) -> tuple:
+    """خروجی: (لیست تعرفه‌ها، خطوط نامعتبر). هر خط: «عدد = مبلغ» (ساعت یا تعداد ممبر، بسته به unit_key)."""
     prices: dict = {}
     bad: list = []
     for raw in (text or "").splitlines():
@@ -416,15 +461,15 @@ def parse_tariffs(text: str) -> tuple:
         if not m:
             bad.append(raw.strip())
             continue
-        hours = int(m.group(1))
+        unit = int(m.group(1))
         price = int(re.sub(r"\D", "", m.group(2)) or 0)
-        if not 1 <= hours <= 8760 or price < 1:
+        if not 1 <= unit <= max_unit or price < 1:
             bad.append(raw.strip())
             continue
-        prices[hours] = price
+        prices[unit] = price
     if len(prices) > MAX_TARIFFS:
         bad.append(f"حداکثر {MAX_TARIFFS} تعرفه مجاز است")
-    tariffs = [{"hours": h, "price": p} for h, p in sorted(prices.items())]
+    tariffs = [{unit_key: u, "price": p} for u, p in sorted(prices.items())]
     return tariffs, bad
 
 
@@ -539,12 +584,22 @@ def usage_for_day(day_iso: str, now: datetime, items: Optional[list]) -> int:
     تعداد لاین‌های اشغال‌شده‌ی یک روز (به وقت تهران) = فروش‌های خودکاری که آن روز در جوین اجباری هستند
     + آیتم‌هایی که ادمین دستی ثبت کرده و آن روز فعال‌اند. آیتم‌های دستی همیشه قابل افزودن‌اند؛
     فقط ظرفیتِ فروش خودکار را کم می‌کنند.
+
+    رزروهای «ممبری» که فعال شده‌اند (status=active) مدت زمان مشخصی ندارند؛ پایانشان با تکمیل
+    تعرفه‌ی ممبر (quota_done) مشخص می‌شود، نه زمان. برای همین بعد از فعال‌شدن، اشغالِ لاین‌شان را
+    به حلقه‌ی دوم (بر اساس آیتم واقعی و quota_done) می‌سپاریم؛ قبل از فعال‌شدن مثل رزروهای ساعتی
+    فقط روز شروع را اشغال می‌کنند.
     """
     d0 = day_start_utc(day_iso)
     d1 = d0 + timedelta(days=1)
-    sold_item_ids = {r["item_id"] for r in RES.values() if r.get("item_id")}
+    sold_item_ids = {
+        r["item_id"] for r in RES.values()
+        if r.get("item_id") and not (r.get("mode") == "members" and r.get("status") == "active")
+    }
     used = 0
     for res in RES.values():
+        if res.get("mode") == "members" and res.get("status") == "active":
+            continue  # اشغالِ این‌ها را آیتم واقعی‌اش در حلقه‌ی پایین (بر اساس quota_done) حساب می‌کند
         if _holds_lane(res, now):
             start, end = _res_interval(res)
             if start < d1 and end > d0:
@@ -592,7 +647,13 @@ def find_unbound(user_id: int, kind: str = "chat") -> Optional[dict]:
     return rows[0] if rows else None
 
 
-def create_reservation(user_id: int, day_iso: str, tariff: dict, kind: str, items: Optional[list]) -> Optional[dict]:
+MEMBERSHIP_PLACEHOLDER_HOURS = 24  # فقط برای محاسبه‌ی ظرفیتِ روز شروع، قبل از فعال‌شدن؛ مدت واقعی زمانی ندارد
+
+
+def create_reservation(
+    user_id: int, day_iso: str, tariff: dict, kind: str, items: Optional[list],
+    mode: str = "hours", members: Optional[int] = None,
+) -> Optional[dict]:
     """بررسی ظرفیت و ثبت رزرو بدون هیچ await بین این دو؛ در نتیجه دو خریدار هم‌زمان یک لاین را نمی‌گیرند."""
     now = utcnow()
     if day_is_full(day_iso, now, items):
@@ -601,7 +662,7 @@ def create_reservation(user_id: int, day_iso: str, tariff: dict, kind: str, item
         "id": new_id(),
         "user_id": user_id,
         "day": day_iso,
-        "hours": int(tariff["hours"]),
+        "hours": int(tariff["hours"]) if mode != "members" else MEMBERSHIP_PLACEHOLDER_HOURS,
         "amount": int(tariff["price"]),
         "status": "awaiting_payment",
         "chat_id": None,
@@ -617,6 +678,8 @@ def create_reservation(user_id: int, day_iso: str, tariff: dict, kind: str, item
         "finished_at": None,
         "report_sent": False,
         "created_at": iso(now),
+        "mode": mode,
+        "members": int(members) if members else None,
     }
     RES[res["id"]] = res
     mark_dirty("sale_reservations", res)
@@ -655,6 +718,17 @@ def _day_label(d: date, today: date, full: bool) -> str:
 
 def tariff_label(t: dict) -> str:
     return f"⏱ {fmt_hours(t['hours'])} — {fmt_money(t['price'])}"
+
+
+def member_tariff_label(t: dict) -> str:
+    return f"👥 {fmt_members(t['members'])} — {fmt_money(t['price'])}"
+
+
+def res_duration(res: dict) -> str:
+    """متن مدت/تعداد ممبرِ یک رزرو، بسته به حالت آن (ساعتی یا ممبری)."""
+    if res.get("mode") == "members":
+        return fmt_members(res.get("members") or 0)
+    return fmt_hours(res["hours"])
 
 
 def add_bot_markup(bot_username: str) -> InlineKeyboardMarkup:
@@ -697,8 +771,8 @@ def guide_steps(bot_username: str) -> list:
         t = tariffs_for(kinds[0])[0]
         example = f"{t['hours']} ساعته مبلغ {t['price']}"
     return [
-        "روی دکمه «خرید جوین» بزنید، نوع (کانال/گروه یا ربات) را مشخص کنید و یک روز خالی را رزرو کنید (روزهای خالی به رنگ سبز 🟢 و روزهای رزرو شده به رنگ قرمز 🔴 هستند).",
-        f"سپس تایم ماندگاری رزرو را انتخاب کنید (مثال: {example}).",
+        "روی دکمه «خرید جوین» بزنید، نوع تعرفه (🎯 ممبری یا ⏰ ساعتی) و نوع (کانال/گروه یا ربات) را مشخص کنید و یک روز خالی را رزرو کنید (روزهای خالی به رنگ سبز 🟢 و روزهای رزرو شده به رنگ قرمز 🔴 هستند).",
+        f"اگر تعرفه‌ی ساعتی را انتخاب کردید، تایم ماندگاری رزرو را انتخاب کنید (مثال: {example})؛ اگر تعرفه‌ی ممبری را انتخاب کردید، تعداد ممبر موردنظرتان را از روی دکمه‌ها انتخاب کنید.",
         "سپس مبلغ را پرداخت کنید و فیش پرداخت را برای ربات ارسال کنید.",
         f"اگر کانال یا گروه دارید، ربات @{bot_username} را با دکمه «افزودن به گروه/کانال» ادمین کنید. اگر ربات دارید، یوزرنیم ربات را برای من بفرستید.",
         "سپس ربات به صورت خودکار گروه/کانال/ربات شما را تشخیص می‌دهد و شما را وارد رزروها می‌کند.",
@@ -722,11 +796,12 @@ def payment_text(res: dict) -> str:
     hold = core._parse_ts(res.get("hold_expires_at"))
     minutes = int(PAYMENT_HOLD.total_seconds() // 60)
     kind = res_kind(res)
+    detail_label = "👥 تعداد ممبر" if res.get("mode") == "members" else "⏱ مدت"
     text = (
         "✅ <b>رزرو شما ثبت شد</b>\n\n"
         f"🏷 نوع: {TYPE_LABEL[kind]}\n"
         f"📅 روز: {fa_day_full(res['day'])}\n"
-        f"⏱ مدت: {fmt_hours(res['hours'])}\n"
+        f"{detail_label}: {res_duration(res)}\n"
         f"💰 مبلغ: <b>{fmt_money(res['amount'])}</b>\n\n"
         f"💳 شماره کارت:\n<code>{fmt_card(CFG['card_number'])}</code>\n"
         f"👤 به نام: <b>{e(CFG['card_name'])}</b>\n\n"
@@ -768,7 +843,7 @@ async def _show_menu(update: Update, text: str = "یکی از گزینه‌ها 
     await reply(update, text, reply_markup=buyer_menu_kb())
 
 
-async def _show_days(update: Update, kind: str) -> None:
+async def _show_days(update: Update, kind: str, mode: str = "hours") -> None:
     user_id = update.effective_user.id
     now = utcnow()
     items = await core.list_all_items()
@@ -785,23 +860,44 @@ async def _show_days(update: Update, kind: str) -> None:
         buttons.append(_btn(label, "danger" if full else "success"))
     rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
     rows.append([_btn(BTN_BACK)])
-    BUYER[user_id] = {"step": "days", "type": kind, "days": labels}
+    BUYER[user_id] = {"step": "days", "type": kind, "mode": mode, "days": labels}
     await reply(
         update,
-        f"{TYPE_LABEL[kind]}\n📅 <b>یک روز خالی را انتخاب کنید</b>\n🟢 خالی  |  🔴 پر",
+        f"{MODE_LABEL[mode]} — {TYPE_LABEL[kind]}\n📅 <b>یک روز خالی را انتخاب کنید</b>\n🟢 خالی  |  🔴 پر",
         reply_markup=_kb(rows, "روز مورد نظر را انتخاب کنید"),
     )
 
 
-async def _show_types(update: Update) -> None:
-    kinds = available_kinds()
-    if len(kinds) == 1:
-        await _show_days(update, kinds[0])
+async def _show_purchase_mode(update: Update) -> None:
+    modes = available_modes()
+    if not modes:
+        await _show_menu(update, "⚠️ خرید جوین هم‌اکنون فعال نیست. بعداً دوباره تلاش کنید.")
         return
-    BUYER[update.effective_user.id] = {"step": "type"}
+    if len(modes) == 1:
+        await _show_types(update, modes[0])
+        return
+    BUYER[update.effective_user.id] = {"step": "mode"}
     await reply(
         update,
-        "🏷 <b>چه چیزی را می‌خواهید در جوین اجباری قرار دهید؟</b>",
+        "🏷 <b>نوع تعرفه را انتخاب کنید:</b>\n\n"
+        "🎯 <b>ممبری</b>: به‌ازای تعداد مشخصی ممبر جدید.\n"
+        "⏰ <b>ساعتی</b>: به‌ازای مدت زمان مشخص.",
+        reply_markup=_kb(
+            [[_btn(BTN_MODE_MEMBER, "primary"), _btn(BTN_MODE_HOURLY, "primary")], [_btn(BTN_BACK)]],
+            "نوع تعرفه را انتخاب کنید",
+        ),
+    )
+
+
+async def _show_types(update: Update, mode: str = "hours") -> None:
+    kinds = available_kinds_for_mode(mode)
+    if len(kinds) == 1:
+        await _show_days(update, kinds[0], mode)
+        return
+    BUYER[update.effective_user.id] = {"step": "type", "mode": mode}
+    await reply(
+        update,
+        f"{MODE_LABEL[mode]}\n🏷 <b>چه چیزی را می‌خواهید در جوین اجباری قرار دهید؟</b>",
         reply_markup=_kb(
             [[_btn(BTN_TYPE_CHAT, "primary"), _btn(BTN_TYPE_BOT, "primary")], [_btn(BTN_BACK)]],
             "نوع را انتخاب کنید",
@@ -817,11 +913,29 @@ async def _show_tariffs(update: Update, day_iso: str, kind: str) -> None:
         labels[label] = idx
         rows.append([_btn(label, "primary")])
     rows.append([_btn(BTN_BACK)])
-    BUYER[update.effective_user.id] = {"step": "tariffs", "type": kind, "day": day_iso, "tariffs": labels}
+    BUYER[update.effective_user.id] = {"step": "tariffs", "type": kind, "mode": "hours", "day": day_iso, "tariffs": labels}
     await reply(
         update,
         f"{TYPE_LABEL[kind]}\n📅 روز انتخابی: <b>{fa_day_full(day_iso)}</b>\n\n⏱ <b>مدت ماندگاری جوین اجباری را انتخاب کنید:</b>",
         reply_markup=_kb(rows, "مدت را انتخاب کنید"),
+    )
+
+
+async def _show_member_tariffs(update: Update, day_iso: str, kind: str) -> None:
+    labels: dict = {}
+    rows = []
+    for idx, t in enumerate(CFG["member_tariffs"]):
+        label = member_tariff_label(t)
+        labels[label] = idx
+        rows.append([_btn(label, "primary")])
+    rows.append([_btn(BTN_BACK)])
+    BUYER[update.effective_user.id] = {
+        "step": "member_tariffs", "type": kind, "mode": "members", "day": day_iso, "tariffs": labels,
+    }
+    await reply(
+        update,
+        f"{TYPE_LABEL[kind]}\n📅 روز انتخابی: <b>{fa_day_full(day_iso)}</b>\n\n👥 <b>تعداد ممبر مورد نظر را انتخاب کنید:</b>",
+        reply_markup=_kb(rows, "تعداد ممبر را انتخاب کنید"),
     )
 
 
@@ -842,22 +956,26 @@ async def _start_buy(update: Update) -> None:
     if hold is not None:
         await _show_payment(update, hold)  # رزروِ منتظر پرداخت دارد؛ ادامه‌ی همان
         return
-    await _show_types(update)
+    await _show_purchase_mode(update)
 
 
 async def _pick_day(update: Update, state: dict, text: str) -> None:
     kind = state.get("type", "chat")
+    mode = state.get("mode", "hours")
     entry = state.get("days", {}).get(text)
     if entry is None:
-        await _show_days(update, kind)
+        await _show_days(update, kind, mode)
         return
     day_iso, _was_full = entry
     items = await core.list_all_items()
     if day_is_full(day_iso, utcnow(), items):
         await reply(update, "🔴 این روز پر شده است. روز دیگری را انتخاب کنید.")
-        await _show_days(update, kind)
+        await _show_days(update, kind, mode)
         return
-    await _show_tariffs(update, day_iso, kind)
+    if mode == "members":
+        await _show_member_tariffs(update, day_iso, kind)
+    else:
+        await _show_tariffs(update, day_iso, kind)
 
 
 async def _pick_tariff(update: Update, state: dict, text: str) -> None:
@@ -869,10 +987,31 @@ async def _pick_tariff(update: Update, state: dict, text: str) -> None:
         await _start_buy(update)
         return
     items = await core.list_all_items()   # await قبل از بررسیِ ظرفیت؛ بررسی و ثبت بعدش پشت‌سرهم و بدون await هستند
-    res = create_reservation(update.effective_user.id, day_iso, tariffs[idx], kind, items)
+    res = create_reservation(update.effective_user.id, day_iso, tariffs[idx], kind, items, mode="hours")
     if res is None:
         await reply(update, "🔴 همین الان آخرین لاین این روز پر شد. روز دیگری را انتخاب کنید.")
-        await _show_days(update, kind)
+        await _show_days(update, kind, "hours")
+        return
+    await _show_payment(update, res)
+
+
+async def _pick_member_tariff(update: Update, state: dict, text: str) -> None:
+    kind = state.get("type", "chat")
+    tariffs = CFG["member_tariffs"]
+    idx = state.get("tariffs", {}).get(text)
+    day_iso = state.get("day")
+    if idx is None or day_iso is None or idx >= len(tariffs):
+        await _start_buy(update)
+        return
+    items = await core.list_all_items()
+    tariff = tariffs[idx]
+    res = create_reservation(
+        update.effective_user.id, day_iso, {"hours": MEMBERSHIP_PLACEHOLDER_HOURS, "price": tariff["price"]},
+        kind, items, mode="members", members=tariff["members"],
+    )
+    if res is None:
+        await reply(update, "🔴 همین الان آخرین لاین این روز پر شد. روز دیگری را انتخاب کنید.")
+        await _show_days(update, kind, "members")
         return
     await _show_payment(update, res)
 
@@ -896,8 +1035,9 @@ async def _show_my(update: Update) -> None:
     lines = []
     for r in rows[:10]:
         kind = res_kind(r)
+        detail_icon = "👥" if r.get("mode") == "members" else "⏱"
         line = (
-            f"{TYPE_LABEL[kind]} — 📅 {fa_day_full(r['day'])} — ⏱ {fmt_hours(r['hours'])}\n"
+            f"{TYPE_LABEL[kind]} — 📅 {fa_day_full(r['day'])} — {detail_icon} {res_duration(r)}\n"
             f"{STATUS_LABEL.get(r['status'], r['status'])}"
         )
         if r["status"] in ("approved", "pending_review", "awaiting_payment") and not r.get("chat_id"):
@@ -944,7 +1084,7 @@ async def bind_bot_username(bot, res: dict, username: str) -> None:
     await notify_admins(
         bot,
         f"🔗 ربات @{e(username)} برای رزرو {user_label(res['user_id'])} "
-        f"({fa_day_full(res['day'])}، {fmt_hours(res['hours'])}) ثبت شد.",
+        f"({fa_day_full(res['day'])}، {res_duration(res)}) ثبت شد.",
     )
     await activate_due(bot)
 
@@ -973,7 +1113,7 @@ async def bind_chat(bot, res: dict, chat_id: int, chat_type: str, title: str, so
     await notify_admins(
         bot,
         f"🔗 {label} «<b>{e(title)}</b>» برای رزرو {user_label(res['user_id'])} "
-        f"({fa_day_full(res['day'])}، {fmt_hours(res['hours'])}) متصل شد.",
+        f"({fa_day_full(res['day'])}، {res_duration(res)}) متصل شد.",
     )
     await activate_due(bot)
 
@@ -1064,7 +1204,7 @@ async def _receive_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE, r
         f"{' (@' + e(user.username) + ')' if user.username else ''} — <code>{user.id}</code>\n"
         f"🏷 نوع: {TYPE_LABEL[res_kind(res)]}\n"
         f"📅 روز جوین: {fa_day_full(res['day'])}\n"
-        f"⏱ مدت: {fmt_hours(res['hours'])}\n"
+        f"{'👥 تعداد ممبر' if res.get('mode') == 'members' else '⏱ مدت'}: {res_duration(res)}\n"
         f"💰 مبلغ: <b>{fmt_money(res['amount'])}</b>"
     )
     if res.get("chat_title"):
@@ -1147,20 +1287,32 @@ async def buyer_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     step = state.get("step")
-    if step == "type":
-        kinds = available_kinds()
-        if text == BTN_TYPE_CHAT and "chat" in kinds:
-            await _show_days(update, "chat")
-        elif text == BTN_TYPE_BOT and "bot" in kinds:
-            await _show_days(update, "bot")
+    if step == "mode":
+        if text == BTN_MODE_MEMBER and mode_available("members"):
+            await _show_types(update, "members")
+        elif text == BTN_MODE_HOURLY and mode_available("hours"):
+            await _show_types(update, "hours")
         else:
-            await _show_types(update)
+            await _show_purchase_mode(update)
+        return
+    if step == "type":
+        mode = state.get("mode", "hours")
+        kinds = available_kinds_for_mode(mode)
+        if text == BTN_TYPE_CHAT and "chat" in kinds:
+            await _show_days(update, "chat", mode)
+        elif text == BTN_TYPE_BOT and "bot" in kinds:
+            await _show_days(update, "bot", mode)
+        else:
+            await _show_types(update, mode)
         return
     if step == "days":
         await _pick_day(update, state, text)
         return
     if step == "tariffs":
         await _pick_tariff(update, state, text)
+        return
+    if step == "member_tariffs":
+        await _pick_member_tariff(update, state, text)
         return
 
     hold = open_hold(user.id)
@@ -1404,17 +1556,19 @@ async def _activate(bot, res: dict) -> None:
                 baseline = None
 
         now = utcnow()
-        expires = now + timedelta(hours=res["hours"])
+        is_membership = res.get("mode") == "members"
+        member_limit = int(res["members"]) if is_membership and res.get("members") else 0
+        expires = None if is_membership else now + timedelta(hours=res["hours"])
         payload = {
             "kind": kind,
             "chat_id": chat_key,
             "title": title,
             "invite_link": link,
-            "expires_at": expires.isoformat(),
+            "expires_at": expires.isoformat() if expires else None,
             "start_members": baseline,
             "peak_members": 0,
             "quota_done": False,
-            "member_limit": 0,
+            "member_limit": member_limit,
             "count_from": now.isoformat(),
             "report_sent": False,
         }
@@ -1434,22 +1588,28 @@ async def _activate(bot, res: dict) -> None:
             chat_kind="bot" if kind == "bot" else kind,
             chat_title=title,
             activated_at=iso(now),
-            expires_at=iso(expires),
+            expires_at=iso(expires) if expires else None,
         )
         _FAIL_NOTIFIED.discard(rid)
         _NEXT_TRY.pop(rid, None)
         await flush()
+        if is_membership:
+            buyer_detail = f"👥 تعداد ممبر: {fmt_members(member_limit)}\n🕓 پایان: به‌محض رسیدن ممبرهای جدید به سقف تعیین‌شده"
+            admin_detail = fmt_members(member_limit)
+        else:
+            buyer_detail = f"⏱ مدت: {fmt_hours(res['hours'])}\n🕓 پایان: {fa_datetime(expires)}"
+            admin_detail = f"{fmt_hours(res['hours'])}، تا {fa_datetime(expires)}"
         await safe_send(
             bot,
             res["user_id"],
             f"🟢 <b>جوین اجباری «{e(title)}» فعال شد.</b>\n"
-            f"⏱ مدت: {fmt_hours(res['hours'])}\n🕓 پایان: {fa_datetime(expires)}\n\n"
+            f"{buyer_detail}\n\n"
             "بعد از پایان، عکس قبل و بعد را برایتان می‌فرستم.",
         )
         await notify_admins(
             bot,
             f"🟢 جوین فروخته‌شده فعال شد: «{e(title)}» — {user_label(res['user_id'])} "
-            f"({fmt_hours(res['hours'])}، تا {fa_datetime(expires)})",
+            f"({admin_detail})",
         )
     except Exception as exc:  # noqa: BLE001
         logger.error("خطای پیش‌بینی‌نشده در فعال‌سازی رزرو %s: %s", rid, exc, exc_info=exc)
@@ -1561,11 +1721,18 @@ def _tariff_lines(title: str, tariffs: list) -> list:
     return [f"\n<b>{title}:</b>"] + [f"• {fmt_hours(t['hours'])} = {fmt_money(t['price'])}" for t in tariffs]
 
 
+def _member_tariff_lines(title: str, tariffs: list) -> list:
+    if not tariffs:
+        return []
+    return [f"\n<b>{title}:</b>"] + [f"• {fmt_members(t['members'])} = {fmt_money(t['price'])}" for t in tariffs]
+
+
 def sale_panel_text(schema_err: Optional[str] = None) -> str:
     lines = ["💰 <b>فروش جوین اجباری خودکار</b>", ""]
     lines.append(f"وضعیت: {'🟢 روشن' if CFG['enabled'] else '🔴 خاموش'}")
     lines += _tariff_lines("تعرفه‌ی کانال و گروه", CFG["tariffs"])
     lines += _tariff_lines("تعرفه‌ی ربات", CFG["bot_tariffs"])
+    lines += _member_tariff_lines("تعرفه‌ی ممبری", CFG["member_tariffs"])
     if CFG["card_number"]:
         lines.append(f"\n💳 <code>{fmt_card(CFG['card_number'])}</code> — {e(CFG['card_name'])}")
     if CFG["lanes"]:
@@ -1601,6 +1768,7 @@ def _summary_text(draft: dict) -> str:
     lines = ["📝 <b>خلاصه‌ی تنظیمات فروش</b>"]
     lines += _tariff_lines("تعرفه‌ی کانال و گروه", draft["tariffs"]) or ["\nتعرفه‌ی کانال و گروه: ندارد"]
     lines += _tariff_lines("تعرفه‌ی ربات", draft["bot_tariffs"]) or ["\nتعرفه‌ی ربات: ندارد"]
+    lines += _member_tariff_lines("تعرفه‌ی ممبری", draft["member_tariffs"]) or ["\nتعرفه‌ی ممبری: ندارد"]
     lines.append(f"\n💳 <code>{fmt_card(draft['card_number'])}</code>\n👤 {e(draft['card_name'])}")
     lines.append(f"🛣 لاین در هر ۲۴ ساعت: {to_fa(draft['lanes'])}")
     lines.append("\nبرای ذخیره روی «ثبت» بزنید.")
@@ -1608,25 +1776,34 @@ def _summary_text(draft: dict) -> str:
 
 
 TARIFF_PROMPT = (
-    "💰 <b>تنظیم تعرفه — مرحله ۱ از ۴</b>\n\n"
+    "💰 <b>تنظیم تعرفه — مرحله ۱ از ۵</b>\n\n"
     "اول تعرفه‌ی <b>کانال و گروه</b> را بفرستید؛ هر خط یک تعرفه، به این شکل:\n"
     "<code>ساعت = مبلغ به تومان</code>\n\n"
     "مثال:\n<code>12 = 25000\n48 = 50000</code>\n\n"
     "(ساعت و مبلغ هر چیزی که بخواهید.) اگر کانال/گروه نمی‌فروشید فقط <code>-</code> بفرستید."
 )
 BOT_TARIFF_PROMPT = (
-    "🤖 <b>تنظیم تعرفه — مرحله ۲ از ۴</b>\n\n"
+    "🤖 <b>تنظیم تعرفه — مرحله ۲ از ۵</b>\n\n"
     "حالا تعرفه‌ی ساعتیِ <b>ربات</b> را با همان فرمت بفرستید:\n"
     "<code>12 = 15000\n48 = 30000</code>\n\n"
     "اگر ربات نمی‌فروشید فقط <code>-</code> بفرستید."
 )
+MEMBER_TARIFF_PROMPT = (
+    "🎯 <b>تنظیم تعرفه — مرحله ۳ از ۵</b>\n\n"
+    "حالا <b>تعرفه‌ی ممبری</b> را بفرستید؛ هر خط یک تعرفه، به این شکل:\n"
+    "<code>تعداد ممبر = مبلغ به تومان</code>\n\n"
+    "مثال:\n<code>100 = 100000\n500 = 450000</code>\n"
+    "(یعنی ۱۰۰ ممبر = صد هزار تومان، ۵۰۰ ممبر = چهارصد و پنجاه هزار تومان.)\n\n"
+    "این‌ها به‌صورت دکمه به خریدار نشان داده می‌شود تا تعداد ممبر موردنظرش را انتخاب کند.\n"
+    "اگر تعرفه‌ی ممبری نمی‌فروشید فقط <code>-</code> بفرستید."
+)
 CARD_PROMPT = (
-    "💳 <b>مرحله ۳ از ۴</b>\n\n"
+    "💳 <b>مرحله ۴ از ۵</b>\n\n"
     "<b>شماره کارت</b> را همراه با <b>نام و نام خانوادگی</b> صاحب کارت بفرستید.\n\n"
     "مثال:\n<code>6037991234567890\nعلی رضایی</code>"
 )
 LANES_PROMPT = (
-    "🛣 <b>مرحله ۴ از ۴ — تعداد لاین هر ۲۴ ساعت</b>\n\n"
+    "🛣 <b>مرحله ۵ از ۵ — تعداد لاین هر ۲۴ ساعت</b>\n\n"
     "یعنی در یک روز چند کانال/گروه/ربات می‌توانند وارد جوین اجباری شوند.\n"
     "اگر مثلاً ۳ لاین بگذارید و خودتان ۲ تا را دستی اضافه کرده باشید، آن روز فقط ۱ فروش خودکار ممکن است؛ "
     "وقتی لاین‌ها (دستی یا خودکار) پر شوند، آن روز برای خریدار قرمز می‌شود ولی شما همچنان می‌توانید دستی اضافه کنید.\n\n"
@@ -1699,10 +1876,11 @@ async def sale_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         CFG_STATE.pop(user_id, None)
         CFG["tariffs"] = draft["tariffs"]
         CFG["bot_tariffs"] = draft["bot_tariffs"]
+        CFG["member_tariffs"] = draft["member_tariffs"]
         CFG["card_number"] = draft["card_number"]
         CFG["card_name"] = draft["card_name"]
         CFG["lanes"] = draft["lanes"]
-        errors = await persist_config("tariffs", "bot_tariffs", "card", "lanes")
+        errors = await persist_config("tariffs", "bot_tariffs", "member_tariffs", "card", "lanes")
         if errors:
             await show(
                 f"❌ ذخیره در دیتابیس ناموفق بود (تا ری‌استارت سرور اعمال می‌ماند):\n<code>{e(errors[0][:200])}</code>",
@@ -1720,7 +1898,7 @@ async def sale_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         lines = ["📅 <b>رزروهای باز</b>", ""]
         for r in rows[:25]:
             lines.append(
-                f"• {TYPE_LABEL[res_kind(r)]} — {fa_day_full(r['day'])} — {fmt_hours(r['hours'])} — {user_label(r['user_id'])}\n"
+                f"• {TYPE_LABEL[res_kind(r)]} — {fa_day_full(r['day'])} — {res_duration(r)} — {user_label(r['user_id'])}\n"
                 f"   {STATUS_LABEL.get(r['status'], r['status'])}"
                 + (f" — {e(r['chat_title'])}" if r.get("chat_title") else "")
             )
@@ -1765,11 +1943,32 @@ async def admin_sale_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await reply(update, BOT_TARIFF_PROMPT, reply_markup=_cancel_kb())
             return True
         state["draft"]["bot_tariffs"] = tariffs
-        if not state["draft"]["tariffs"] and not tariffs:
+        state["step"] = "member_tariffs"
+        await reply(update, MEMBER_TARIFF_PROMPT, reply_markup=_cancel_kb())
+        return True
+
+    if step == "member_tariffs":
+        if _is_skip(text):
+            member_tariffs, bad = [], []
+        else:
+            member_tariffs, bad = parse_tariffs(text, "members", MAX_MEMBER_TARIFF)
+            if not member_tariffs and not bad:
+                bad = ["(خالی)"]
+        if bad:
+            detail = "\n".join(f"• <code>{e(b)}</code>" for b in bad[:8])
+            await reply(
+                update,
+                "❌ فرمت تعرفه درست نیست.\n\nخطوط نامعتبر:\n" + detail +
+                "\n\nهر خط باید مثل <code>100 = 100000</code> باشد (یا <code>-</code> برای «ندارم»). دوباره بفرستید.",
+                reply_markup=_cancel_kb(),
+            )
+            return True
+        state["draft"]["member_tariffs"] = member_tariffs
+        if not state["draft"]["tariffs"] and not state["draft"]["bot_tariffs"] and not member_tariffs:
             state["step"] = "tariffs"
             await reply(
                 update,
-                "❌ حداقل یکی از دو تعرفه (کانال/گروه یا ربات) باید ثبت شود. از اول شروع می‌کنیم.\n\n" + TARIFF_PROMPT,
+                "❌ حداقل یکی از سه تعرفه (کانال/گروه، ربات یا ممبری) باید ثبت شود. از اول شروع می‌کنیم.\n\n" + TARIFF_PROMPT,
                 reply_markup=_cancel_kb(),
             )
             return True
